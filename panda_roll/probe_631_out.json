@@ -1,0 +1,133 @@
+[
+  {
+    "ts_enabled": false,
+    "end_concepts": 3,
+    "end_named": 3,
+    "end_part_of": 3,
+    "end_confidence": 0.653,
+    "end_abstain": true,
+    "first_task_identity": [
+      "circle",
+      "color_1"
+    ],
+    "old_task_retained": false,
+    "anchor_graph": {
+      "n_anchors": 72,
+      "n_mapped": 3,
+      "n_merges": 69,
+      "multi_pathway": 0
+    },
+    "permanence": {
+      "n_kept": 4,
+      "charges": {
+        "0": 0.163,
+        "1": 0.163,
+        "133": 0.163,
+        "134": 0.163
+      },
+      "n_replays": 125
+    },
+    "silent_leak": {
+      "n_latent": 0,
+      "n_promoted": 671,
+      "pairs": []
+    },
+    "goal_stack": {
+      "depth": 1,
+      "goals": [
+        0
+      ],
+      "root": 0,
+      "drift_count": 4,
+      "n_reanchor": 9
+    },
+    "growth_bounds": {
+      "n_protect": 493,
+      "suppress_new": false,
+      "suppress_until": 351,
+      "births_in_window": 4
+    },
+    "output_anchor": {
+      "last_action": null,
+      "n_output_links": 12,
+      "n_actions": 95,
+      "n_precondition_fail": 40
+    },
+    "stability": {
+      "n_events": 0,
+      "degraded": 0,
+      "recent": []
+    },
+    "branch_final": "decide"
+  },
+  {
+    "ts_enabled": true,
+    "end_concepts": 3,
+    "end_named": 1,
+    "end_part_of": 2,
+    "end_confidence": 0.333,
+    "end_abstain": true,
+    "first_task_identity": null,
+    "old_task_retained": false,
+    "anchor_graph": {
+      "n_anchors": 8,
+      "n_mapped": 3,
+      "n_merges": 5,
+      "multi_pathway": 0
+    },
+    "permanence": {
+      "n_kept": 3,
+      "charges": {
+        "0": 0.427,
+        "1": 0.427,
+        "9": 0.427
+      },
+      "n_replays": 102
+    },
+    "silent_leak": {
+      "n_latent": 0,
+      "n_promoted": 56,
+      "pairs": []
+    },
+    "goal_stack": {
+      "depth": 1,
+      "goals": [
+        0
+      ],
+      "root": 0,
+      "drift_count": 3,
+      "n_reanchor": 16
+    },
+    "growth_bounds": {
+      "n_protect": 42,
+      "suppress_new": false,
+      "suppress_until": -1,
+      "births_in_window": 2
+    },
+    "output_anchor": {
+      "last_action": {
+        "verb": "name",
+        "target_anchor": 0,
+        "winner": 0,
+        "params": {
+          "evidence": 0.0,
+          "modality": "text"
+        },
+        "precondition_met": false,
+        "recheck": {
+          "modality": "text",
+          "winner": 0
+        }
+      },
+      "n_output_links": 4,
+      "n_actions": 94,
+      "n_precondition_fail": 94
+    },
+    "stability": {
+      "n_events": 0,
+      "degraded": 0,
+      "recent": []
+    },
+    "branch_final": "abstain"
+  }
+]

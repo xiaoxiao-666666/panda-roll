@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Generated outputs, logs and databases
+/panda_roll/outputs/*
+!/panda_roll/outputs/.gitkeep
+logs/
+*.log
+*.sqlite
+*.db
+
+# Model and binary artifacts (publish through Release)
+*.pkl
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.zip
+*.7z
+*.rar
+
+# Local raw development ledgers / planning notes
+panda_roll/LEDGER.md
+panda_roll/*SPEC*.md
+panda_roll/REDESIGN_PLAN_*.md
+panda_roll/ENGINEERING_*.md
+panda_roll/DESIGN_AND_BOUNDARY.md
+panda_roll/REPORT_*.md
+panda_roll/CAPACITY_CURVE_*.md
+panda_roll/SCALING_*.md

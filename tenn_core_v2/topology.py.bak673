@@ -1,0 +1,312 @@
+# -*- coding: utf-8 -*-
+"""
+topology.py —— 分层分区与接线拓扑（生长中枢 / 修剪 / 连接查询）
+
+模块功能：
+    定义 6 层分区（感知编码层 L0 / 核心表征层 L1 / 递归保持层 L2 / 门控层 L3 /
+    重放巩固层 L4 / 输出层 L5）的神经元规模、类型配比、层间连接概率与延迟、
+    初始权重分布；实现接线中枢的自主生长（活动相关性 → 生长概率 → 总量上限）
+    与弱突触修剪（弱权重 + 长期静默双条件 → 最小连接兜底），以及按类型分类的
+    连接查询。所有突触写入 / 删除均回写连接表，下一时刻网络真实读取。
+
+设计依据（万轮归档结论）：
+    # ✅ 保留（实验验证：归档结论 B-02 —— 按活动相关性生长的突触优于按
+        频次累加生长；WIRING_ABLATION 建议"常用权重涨、不用衰减"的突触巩固）
+    # ✅ 保留（实验验证：归档结论 B-03 —— 零利用突触可被安全撤除且不误剪
+        在用突触（head0 误剪后精度 1.0→0.52），故修剪必须带静默计数与最小
+        连接兜底）
+    # ❌ 剔除（实验验证：WIRING_ABLATION —— 全连/活跃采样/功能选择三种接线
+        无功能差异，接线精度不是瓶颈；因此不做"按语义功能选接线"的复杂选路，
+        保留概率生长 + 静默修剪的最小闭环）
+    # ✅ 保留（实验验证：归档结论 B-01 —— 层间异构延迟（1~3 拍）支持再入
+        延迟对齐，消除瞬时反馈振荡）
+"""
+
+import math
+from collections import deque
+
+import numpy as np
+
+# ---- 层编号常量 ----
+L0 = 0   # 感知编码层
+L1 = 1   # 核心表征层
+L2 = 2   # 递归保持层
+L3 = 3   # 门控层
+L4 = 4   # 重放巩固层
+L5 = 5   # 输出层
+
+LAYER_NAMES = ['感知编码层', '核心表征层', '递归保持层', '门控层', '重放巩固层', '输出层']
+
+
+class Synapse:
+    """突触记录：权重 / 延迟 / 类型 / 静默账本 / 在途脉冲队列。"""
+
+    __slots__ = ('pre', 'post', 'w', 'delay', 'stype', 'from_layer', 'to_layer',
+                 'key', 'born', 'last_active', 'silent_count', 'queue')
+
+    def __init__(self):
+        self.pre = -1
+        self.post = -1
+        self.w = 0.0
+        self.delay = 1
+        self.stype = 'E'        # 'E' 兴奋 / 'I' 抑制（由突触前神经元类型决定）
+        self.from_layer = -1
+        self.to_layer = -1
+        self.key = (-1, -1)
+        self.born = 0           # 诞生时间步
+        self.last_active = 0    # 最近一次释放时刻
+        self.silent_count = 0   # 连续静默计数
+        self.queue = deque()    # 在途脉冲剩余延迟队列
+
+
+class NetworkTopology:
+    """6 层分区拓扑 + 接线中枢（生长 / 修剪）+ 连接查询。"""
+
+    def __init__(self, params=None, rng=None):
+        p = {} if params is None else params
+        self.rng = rng if rng is not None else np.random.default_rng(1)
+
+        # ---- 6 层分区：神经元规模 / 类型配比 / ID 范围 ----
+        self.layer_names = list(LAYER_NAMES)
+        self.layer_size = [int(x) for x in p.get('layer_sizes', [48, 64, 32, 24, 32, 12])]
+        self.e_ratio = [float(x) for x in p.get('e_ratios', [1.0, 0.8, 0.8, 1.0, 0.8, 1.0])]
+        self.layer_start = []
+        acc = 0
+        for s in self.layer_size:
+            self.layer_start.append(acc)
+            acc += s
+        self.total_neurons = acc
+        self.neuron_layer_of = []
+        self.neuron_types = []
+        for lay in range(6):
+            n_exc = int(round(self.layer_size[lay] * self.e_ratio[lay]))
+            for i in range(self.layer_size[lay]):
+                self.neuron_layer_of.append(lay)
+                self.neuron_types.append('E' if i < n_exc else 'I')
+
+        # ---- 层间连接概率矩阵 / 延迟拍数 / 初始权重分布 ----
+        self.conn_prob = dict(p.get('conn_prob', {
+            (0, 1): 0.22, (1, 1): 0.10, (1, 2): 0.18, (2, 1): 0.12, (2, 2): 0.10,
+            (1, 3): 0.16, (3, 5): 0.25, (1, 5): 0.10, (1, 4): 0.14, (4, 4): 0.10,
+            (4, 2): 0.08}))
+        self.conn_delay = dict(p.get('conn_delay', {
+            (0, 1): 1, (1, 1): 1, (1, 2): 2, (2, 1): 2, (2, 2): 1,
+            (1, 3): 1, (3, 5): 1, (1, 5): 2, (1, 4): 1, (4, 4): 1, (4, 2): 2}))
+        self.w_range = dict(p.get('w_range', {
+            (0, 1): (0.4, 0.8), (1, 1): (0.08, 0.2), (1, 2): (0.2, 0.45),
+            (2, 1): (0.1, 0.3), (2, 2): (0.08, 0.2), (1, 3): (0.2, 0.5),
+            (3, 5): (0.3, 0.7), (1, 5): (0.15, 0.4), (1, 4): (0.2, 0.5),
+            (4, 4): (0.1, 0.25), (4, 2): (0.1, 0.3)}))
+
+        # ---- 接线中枢参数（生长阈值 / 修剪阈值 / 子耦合距离） ----
+        self.grow_thresh = float(p.get('grow_thresh', 0.4))      # 生长相关性阈值 | 重合度 | 0.4
+        self.grow_temp = float(p.get('grow_temp', 0.08))        # 生长概率温度 | 0.08
+        self.grow_w_lo = float(p.get('grow_w_lo', 0.05))        # 新生突触权重下限 | mV
+        self.grow_w_hi = float(p.get('grow_w_hi', 0.15))        # 新生突触权重上限 | mV
+        self.sub_couple_dist = int(p.get('sub_couple_dist', 24))  # 子耦合空间距离半径 | 24
+        self.max_total_conn = int(p.get('max_total_conn', 4000))  # 连接总数上限 | 4000
+        self.min_in_conn = int(p.get('min_in_conn', 2))           # 每神经元最小输入数（兜底）
+        self.min_out_conn = int(p.get('min_out_conn', 1))         # 每神经元最小输出数（兜底）
+        self.prune_thresh = float(p.get('prune_thresh', 0.05))    # 弱突触权重阈值 | mV | 0.05
+        self.prune_silent_limit = int(p.get('prune_silent_limit', 200))  # 长期静默判定 | 步
+        self.prune_weak_grace = int(p.get('prune_weak_grace', 60))      # 弱突触静默宽限 | 步
+        self.grow_mask = set(p.get('grow_mask', [(1, 1), (2, 2), (2, 1), (4, 4)]))  # 允许生长的层对
+        self.recruit_gain = float(p.get('recruit_gain', 1.0))  # 判别维反向募集增益 | 0=关
+        self.i_weight_scale = float(p.get('i_weight_scale', 0.5))  # 抑制突触权重缩放 | 0.5
+
+        # ---- 连接表 ----
+        self.registry = []                # 全部突触（顺序账本）
+        self.in_conns = [[] for _ in range(self.total_neurons)]
+        self.out_conns = [[] for _ in range(self.total_neurons)]
+        self.adjacency = set()            # (pre, post) 存在性索引
+        self.synapse_map = {}             # key -> Synapse
+        self.clock = 0                    # 拓扑时钟（静默账本 / 诞生戳）
+
+        # ---- 初始随机接线 ----
+        self._init_wiring()
+
+    # ------------------------------------------------------------------ #
+    def _init_wiring(self):
+        """按连接概率矩阵建立初始连接：权重按类型 / 层对分布，延迟按层对配置。
+
+        总量上限检查（#605 记录缝隙的纠错）：接线达到 max_total_conn 即停。"""
+        for (fl, tl), prob in self.conn_prob.items():
+            if fl == tl:
+                pre_pool = self.layer_ids(fl)
+                post_pool = self.layer_ids(tl)
+            else:
+                pre_pool = self.layer_ids(fl)
+                post_pool = self.layer_ids(tl)
+            w_lo, w_hi = self.w_range.get((fl, tl), (0.2, 0.5))
+            base_delay = self.conn_delay.get((fl, tl), 1)
+            for pre in pre_pool:
+                for post in post_pool:
+                    if len(self.registry) >= self.max_total_conn:
+                        return
+                    if pre == post:
+                        continue
+                    if (pre, post) in self.adjacency:
+                        continue
+                    if self.rng.random() >= prob:
+                        continue
+                    w = self.rng.uniform(w_lo, w_hi)
+                    if self.neuron_types[pre] == 'I':
+                        w = -w * self.i_weight_scale         # 抑制型突触权重为负（独立缩放）
+                    delay = base_delay + int(self.rng.integers(0, 2))
+                    self.add_synapse(pre, post, w, delay)
+
+    # ------------------------------------------------------------------ #
+    def add_synapse(self, pre, post, w, delay):
+        """新增突触并同步更新全部连接表（存在性 / 输入 / 输出 / 账本）。"""
+        key = (int(pre), int(post))
+        if key in self.adjacency:
+            return None
+        s = Synapse()
+        s.pre = int(pre)
+        s.post = int(post)
+        s.w = float(w)
+        s.delay = max(1, int(delay))
+        s.stype = self.neuron_types[pre]
+        s.from_layer = self.neuron_layer_of[pre]
+        s.to_layer = self.neuron_layer_of[post]
+        s.key = key
+        s.born = self.clock
+        s.last_active = self.clock
+        s.silent_count = 0
+        self.adjacency.add(key)
+        self.registry.append(s)
+        self.in_conns[s.post].append(s)
+        self.out_conns[s.pre].append(s)
+        self.synapse_map[key] = s
+        return s
+
+    def _remove_synapse(self, s):
+        """删除突触并同步更新全部连接表。"""
+        self.registry.remove(s)
+        self.adjacency.discard(s.key)
+        self.synapse_map.pop(s.key, None)
+        if s in self.in_conns[s.post]:
+            self.in_conns[s.post].remove(s)
+        if s in self.out_conns[s.pre]:
+            self.out_conns[s.pre].remove(s)
+
+    def iter_synapses(self):
+        """返回当前全部突触的浅拷贝迭代（允许迭代期间安全快照）。"""
+        return list(self.registry)
+
+    def tick_silence(self):
+        """每步推进静默账本：全部突触静默计数 +1（账本只增，释放时清零）。"""
+        self.clock += 1
+        for s in self.registry:
+            if s.silent_count < 2 ** 31:
+                s.silent_count += 1
+
+    def mark_active(self, syn):
+        """突触成功释放时清零静默计数、更新最近活跃时刻。"""
+        syn.silent_count = 0
+        syn.last_active = self.clock
+
+    # ------------------------------------------------------------------ #
+    def grow_connections(self, activity, binding_members=None):
+        """接线中枢自主生长：候选筛选 → 生长概率 → 新突触初始化 → 总量上限。
+
+        activity: dict { 神经元ID -> 近窗口发放时刻集合 }（活动相关性证据）。
+        binding_members: 当期活跃绑定簇成员集（L1）。(2,1) 反向募集（判别维→
+        绑定层）要求 post 必须属于活跃绑定簇——募集只围绕在用绑定展开，
+        不向静默绑定撒线；binding_members=None 时不做该约束（兼容旧调用）。
+        """
+        grown = 0
+        if len(self.registry) >= self.max_total_conn:
+            return grown
+
+        # (1) 候选突触筛选规则：允许生长的层对 + 空间距离 + 发放重合度
+        candidates = []
+        for (fl, tl) in self.grow_mask:
+            if (fl, tl) == (2, 1) and self.recruit_gain <= 0.0:
+                continue                     # 反向募集关断（病变对照开关）
+            pre_ids = self.layer_ids(fl)
+            post_ids = self.layer_ids(tl)
+            for pre in pre_ids:
+                act_pre = activity.get(pre)
+                if not act_pre:
+                    continue
+                n_pre = len(act_pre)
+                for post in post_ids:
+                    if pre == post:
+                        continue
+                    if (pre, post) in self.adjacency:
+                        continue
+                    if (fl, tl) == (2, 1) and binding_members is not None \
+                            and post not in binding_members:
+                        continue             # 反向募集只落在活跃绑定簇成员上
+                    if abs(pre - post) > self.sub_couple_dist:   # 子耦合空间距离约束
+                        continue
+                    act_post = activity.get(post)
+                    if not act_post:
+                        continue
+                    # 发放重合度（突触前/后活动相关性）
+                    inter = len(act_pre & act_post)
+                    denom = min(n_pre, len(act_post))
+                    if denom <= 0:
+                        continue
+                    corr = inter / float(denom)
+                    if corr < self.grow_thresh:
+                        continue
+                    # (2) 生长概率计算（基于活动相关性的 S 形函数）
+                    p_grow = 1.0 / (1.0 + math.exp(-(corr - self.grow_thresh) / self.grow_temp))
+                    if self.rng.random() < p_grow:
+                        candidates.append((pre, post, corr))
+
+        # 相关性降序，总量上限约束（满额即停）
+        candidates.sort(key=lambda x: -x[2])
+        for pre, post, _corr in candidates:
+            if len(self.registry) >= self.max_total_conn:
+                break
+            # (3) 新突触初始化：权重（类型符号 + 抑制独立缩放）、延迟（按距离分档）、类型
+            w = self.rng.uniform(self.grow_w_lo, self.grow_w_hi)
+            if self.neuron_types[pre] == 'I':
+                w = -w * self.i_weight_scale
+            delay = 1 + min(2, abs(pre - post) // 8)
+            self.add_synapse(pre, post, w, delay)
+            grown += 1
+        return grown
+
+    # ------------------------------------------------------------------ #
+    def prune_connections(self):
+        """弱突触修剪：弱权重阈值判定 + 长期静默计数判定 + 最小连接兜底。"""
+        pruned = 0
+        for s in self.iter_synapses():
+            weak = abs(s.w) < self.prune_thresh
+            silent = s.silent_count >= self.prune_silent_limit
+            # 删除条件：弱且静默超过宽限期，或长期静默（无论强弱）
+            if not ((weak and s.silent_count >= self.prune_weak_grace) or silent):
+                continue
+            # 最小连接数兜底保护：剪后仍须满足每神经元最低输入/输出
+            if len(self.in_conns[s.post]) <= self.min_in_conn:
+                continue
+            if len(self.out_conns[s.pre]) <= self.min_out_conn:
+                continue
+            self._remove_synapse(s)
+            pruned += 1
+        return pruned
+
+    # ------------------------------------------------------------------ #
+    def get_connections(self, neuron_id):
+        """查询目标神经元的全部输入 / 输出连接，按兴奋 / 抑制分类返回。"""
+        nid = int(neuron_id)
+        in_exc = [(s.pre, s.w, s.delay, s.stype) for s in self.in_conns[nid] if s.stype == 'E']
+        in_inh = [(s.pre, s.w, s.delay, s.stype) for s in self.in_conns[nid] if s.stype == 'I']
+        out_exc = [(s.post, s.w, s.delay, s.stype) for s in self.out_conns[nid] if s.stype == 'E']
+        out_inh = [(s.post, s.w, s.delay, s.stype) for s in self.out_conns[nid] if s.stype == 'I']
+        return {'in_exc': in_exc, 'in_inh': in_inh, 'out_exc': out_exc, 'out_inh': out_inh}
+
+    # ------------------------------------------------------------------ #
+    def layer_ids(self, layer):
+        """返回指定层的神经元 ID 列表。"""
+        return list(range(self.layer_start[layer], self.layer_start[layer] + self.layer_size[layer]))
+
+    def neuron_layer(self, neuron_id):
+        return self.neuron_layer_of[int(neuron_id)]
+
+    def total_connections(self):
+        return len(self.registry)

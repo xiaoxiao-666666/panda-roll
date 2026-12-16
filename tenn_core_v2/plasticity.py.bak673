@@ -1,0 +1,233 @@
+# -*- coding: utf-8 -*-
+"""
+plasticity.py —— 突触可塑性与学习规则（STDP / 资格迹 / 调质门控 / 稳态缩放）
+
+模块功能：
+    全部学习信号为局部可达的事件级信号：时序 STDP（正负指数窗）、每突触资格迹
+    （前脉冲上升 / 后脉冲调制 / 指数衰减）、神经调质门控固化（迹 → 权重，局部
+    作用范围）、乘性稳态缩放（总输入权重 → 目标偏差 → 乘性缩放）。无任何全局
+    误差反传、无标签监督、无频次直接改写权重。
+
+设计依据（万轮归档结论）：
+    # ✅ 保留（实验验证：归档结论 D-01 —— 时序 STDP 正负窗优于固定权重增量；
+        VESICLE_NMDA_SPLIT 确认 NMDA 依赖的时序窗是闭环放大主路径）
+    # ✅ 保留（实验验证：归档结论 D-02 —— 资格迹 + 调质门控可在无监督下
+        选择性固化；VESICLE_LOCK_TRACE 确认迹锁定（R .86-.91）稳定可复现）
+    # ✅ 保留（实验验证：归档结论 D-03 —— 乘性稳态缩放保持权重分布形态，
+        VESICLE_HOMEOSTASIS / HOMEO_TARGET 系列确认目标总量缩放有效）
+    # ❌ 剔除（实验验证：归档结论 F-02 —— 固定权重增量对时序信息不敏感，
+        表征重合度低于 STDP 17%，被 D-01 证伪）
+    # ❌ 剔除（实验验证：HYBRID_CONCLUSION —— 端到端 + 外部状态锚无增益，
+        故不引入任何外部监督锚定项）
+"""
+
+import math
+
+import numpy as np
+
+
+class PlasticityEngine:
+    """突触可塑性引擎：全部学习规则原生手写，逐突触显式更新并回写真实权重。"""
+
+    def __init__(self, topo, neurons, params=None, rng=None):
+        self.topo = topo
+        self.neurons = neurons
+        p = {} if params is None else params
+        self.rng = rng if rng is not None else np.random.default_rng(2)
+
+        # ---- 显式参数（含义 | 单位 | 基准 | 范围） ----
+        self.a_plus  = float(p.get('a_plus', 0.01))       # LTP 幅值 | 权重/次 | 0.01 | [1e-4, 0.1]
+        self.a_minus = float(p.get('a_minus', 0.012))     # LTD 幅值 | 权重/次 | 0.012 | [1e-4, 0.1]
+        self.tau_plus  = float(p.get('tau_plus', 20.0))   # 正向窗口时间常数 | ms | 20 | [5, 60]
+        self.tau_minus = float(p.get('tau_minus', 20.0))  # 反向窗口时间常数 | ms | 20 | [5, 60]
+        self.lr_stdp   = float(p.get('lr_stdp', 0.5))     # STDP 学习率缩放 | 0.5 | [0.05, 2.0]
+        self.w_e_max = float(p.get('w_e_max', 1.0))       # 兴奋权重上限 | mV | 1.0
+        self.w_e_min = float(p.get('w_e_min', 0.001))     # 兴奋权重下限（零值保护）| mV
+        self.w_i_max = float(p.get('w_i_max', -0.02))     # 抑制权重上限（保持负号）| mV
+        self.w_i_min = float(p.get('w_i_min', -1.0))      # 抑制权重下限 | mV
+        self.tau_e = float(p.get('tau_e', 30.0))          # 资格迹衰减常数 | ms | 30 | [10, 100]
+        self.trace_inc_p = float(p.get('trace_inc_p', 0.2))   # 迹上升增量 | 0.2
+        self.post_mod = float(p.get('post_mod', 1.1))     # 迹后脉冲乘性调制 | 1.1
+        self.post_add = float(p.get('post_add', 0.05))    # 迹后脉冲加性调制 | 0.05
+        self.trace_max_p = float(p.get('trace_max_p', 2.0))   # 迹上限 | 2.0
+        self.stdp_window = int(p.get('stdp_window', 12))  # STDP 生效时间窗 | 步 | 12 | [5, 40]
+        self.trace_floor = float(p.get('trace_floor', 0.01))  # 迹门控下限 | 0.01
+        self.mod_gate_thresh = float(p.get('mod_gate_thresh', 0.35))  # 调质门开阈 | 0.35 | [0.1, 0.9]
+        self.consolidate_lr = float(p.get('consolidate_lr', 0.03))    # 调质固化学习率 | 0.03
+        self.local_radius = int(p.get('local_radius', 24))            # 局部作用半径 | 24
+        self.target_total = float(p.get('target_total', 3.0))         # 目标总输入权重 | mV | 3.0
+        self.beta_scaling = float(p.get('beta_scaling', 0.02))        # 稳态缩放系数 | 0.02
+        self.scale_min = float(p.get('scale_min', 0.5))               # 缩放系数下限 | 0.5
+        self.scale_max = float(p.get('scale_max', 1.5))               # 缩放系数上限 | 1.5
+
+        # ---- 引擎状态 ----
+        self.traces = {}                # 每突触资格迹：key -> trace
+        self.last_pre_spike = {}        # 神经元最近发放时刻（突触前视角）
+        self.last_post_spike = {}       # 神经元最近发放时刻（突触后视角）
+        self.cur_pre = set()            # 本步发放集合
+        self.cur_post = set()
+        self._ctx_syn = None            # stdp_update 的类型上下文（由 apply_stdp 置位）
+        self.total_stdp_applied = 0
+        self.total_consolidated = 0
+        self.total_scaled = 0
+        self.eps = 1e-9
+
+    # ------------------------------------------------------------------ #
+    def record_step(self, fired_set, t):
+        """记录本步发放集合，并更新每神经元的最近发放时刻。"""
+        self.cur_pre = set(fired_set)
+        self.cur_post = set(fired_set)
+        for nid in fired_set:
+            self.last_pre_spike[nid] = t
+            self.last_post_spike[nid] = t
+
+    # ------------------------------------------------------------------ #
+    def stdp_update(self, pre_spike_time, post_spike_time, weight):
+        """STDP 权重更新显式公式：时间差 → 正/反向指数窗 → 增量与学习率缩放 → 截断。"""
+        dt = float(post_spike_time) - float(pre_spike_time)
+        # 突触前后脉冲时间差计算
+        if dt > 0.0:
+            # 正向窗口（后脉冲晚于前脉冲 → LTP）：指数衰减公式
+            dw = self.lr_stdp * self.a_plus * math.exp(-dt / max(self.tau_plus, 1e-6))
+            cap = self.lr_stdp * self.a_plus
+            if dw > cap:
+                dw = cap
+        elif dt < 0.0:
+            # 反向窗口（后脉冲早于前脉冲 → LTD）：指数衰减公式
+            dw = -self.lr_stdp * self.a_minus * math.exp(dt / max(self.tau_minus, 1e-6))
+            cap = -self.lr_stdp * self.a_minus
+            if dw < cap:
+                dw = cap
+        else:
+            dw = 0.0                                          # 同拍脉冲：中性（零保护）
+        # 权重增量计算与学习率缩放 → 新权重
+        w_new = float(weight) + dw
+        # 权重上下限截断（按突触类型；上下文由 apply_stdp 置位）
+        if self._ctx_syn is not None:
+            w_new = self._clamp_w(self._ctx_syn, w_new)
+        else:
+            if w_new > self.w_e_max:
+                w_new = self.w_e_max
+            if w_new < self.w_e_min:
+                w_new = self.w_e_min
+        return w_new
+
+    # ------------------------------------------------------------------ #
+    def eligibility_trace_step(self):
+        """资格迹追踪与衰减：前脉冲上升 / 后脉冲调制 / 每步指数衰减 / 边界约束。"""
+        k_e = 1.0 - math.exp(-1.0 / max(self.tau_e, 1e-6))
+        for syn in self.topo.iter_synapses():
+            tr = self.traces.get(syn.key, 0.0)
+            pre_fired = syn.pre in self.cur_pre
+            post_fired = syn.post in self.cur_post
+            # 突触前脉冲触发的迹上升
+            if pre_fired:
+                tr += self.trace_inc_p
+            # 突触后脉冲触发的迹调制（乘性 + 加性）
+            if post_fired:
+                tr = tr * self.post_mod + self.post_add
+            # 每步指数衰减计算（无脉冲时同样衰减）
+            tr = tr * (1.0 - k_e)
+            # 迹值边界约束
+            if tr > self.trace_max_p:
+                tr = self.trace_max_p
+            if tr < 0.0:
+                tr = 0.0
+            self.traces[syn.key] = tr
+        return len(self.traces)
+
+    # ------------------------------------------------------------------ #
+    def apply_stdp(self):
+        """对时间窗内存在前后发放对的突触逐条应用 STDP（迹门控 + 类型截断）。"""
+        changed = 0
+        for syn in self.topo.iter_synapses():
+            pre_t = self.last_pre_spike.get(syn.pre, -10 ** 9)
+            post_t = self.last_post_spike.get(syn.post, -10 ** 9)
+            if pre_t < 0 or post_t < 0:
+                continue
+            if abs(post_t - pre_t) > self.stdp_window:
+                continue
+            post_n = self.neurons[syn.post]
+            # 资格迹门控：突触后神经元迹低于下限时跳过（防噪声点散）
+            if post_n.trace <= self.trace_floor:
+                continue
+            self._ctx_syn = syn
+            w_new = self.stdp_update(pre_t, post_t, syn.w)
+            self._ctx_syn = None
+            if w_new != syn.w:
+                syn.w = w_new
+                changed += 1
+        self.total_stdp_applied += changed
+        return changed
+
+    # ------------------------------------------------------------------ #
+    def modulator_gate_update(self, modulator_signal):
+        """神经调质门控下的权重固化：信号强度判定 → 迹转权重 → 局部范围限制 → 截断。"""
+        m = float(modulator_signal)
+        # 调质信号强度判定（0~1 截断）
+        if m > 1.0:
+            m = 1.0
+        if m < 0.0:
+            m = 0.0
+        if m < self.mod_gate_thresh:
+            return 0                                      # 门关闭：不固化
+        count = 0
+        for key, tr in self.traces.items():
+            syn = self.topo.synapse_map.get(key)
+            if syn is None:
+                continue
+            # 局部作用范围限制：同层自环或空间距离半径内
+            if not (syn.from_layer == syn.to_layer or abs(syn.pre - syn.post) <= self.local_radius):
+                continue
+            if tr <= self.trace_floor:
+                continue
+            # 资格迹到权重变化的转换公式
+            dw = tr * m * self.consolidate_lr
+            syn.w = self._clamp_w(syn, syn.w + dw)
+            count += 1
+        self.total_consolidated += count
+        return count
+
+    # ------------------------------------------------------------------ #
+    def homeostatic_scaling(self):
+        """突触稳态缩放：总输入统计 → 目标偏差 → 乘性缩放系数 → 单权重保护。"""
+        scaled = 0
+        for nid in range(self.topo.total_neurons):
+            ins = self.topo.in_conns[nid]
+            if not ins:
+                continue
+            # 神经元总输入权重统计（绝对值）
+            total_in = sum(abs(s.w) for s in ins)
+            if total_in <= self.eps:
+                continue
+            # 目标总权重偏差计算
+            deviation = self.target_total - total_in
+            # 缩放系数计算（乘性）
+            scale = 1.0 + self.beta_scaling * (deviation / (self.target_total + self.eps))
+            if scale > self.scale_max:
+                scale = self.scale_max
+            if scale < self.scale_min:
+                scale = self.scale_min
+            # 乘性缩放全部输入突触
+            for s in ins:
+                s.w = self._clamp_w(s, s.w * scale)
+            scaled += len(ins)
+        self.total_scaled += scaled
+        return scaled
+
+    # ------------------------------------------------------------------ #
+    def _clamp_w(self, syn, w):
+        """单突触权重上下限保护（按兴奋 / 抑制类型，抑制权重保持负号）。"""
+        if not math.isfinite(w):
+            w = 0.0 if syn.stype == 'E' else -0.02
+        if syn.stype == 'I':
+            if w > self.w_i_max:
+                w = self.w_i_max
+            if w < self.w_i_min:
+                w = self.w_i_min
+        else:
+            if w > self.w_e_max:
+                w = self.w_e_max
+            if w < self.w_e_min:
+                w = self.w_e_min
+        return w

@@ -1,0 +1,363 @@
+# -*- coding: utf-8 -*-
+"""native_event_core.py — #730 原生 SoA/GPU 三态 LIF 事件核心压力实现。
+
+只替换执行后端，不引入 nn/optim/梯度/统计拟合。保留：三态 LIF、异参阈值、
+六层连接方向、E/I、1~2 拍延迟、通路与囊泡两次随机释放、突触资格迹、STDP、
+神经元阈值稳态。固定拓扑：本文件尚未实现生长/修剪、突触稳态缩放和高层概念账本。
+"""
+import math
+import torch
+
+STATE_QUIET = 0
+STATE_EXCITED = 1
+STATE_INHIBITED = 2
+
+
+class NativeEventCore:
+    BASE_SIZES = (88, 512, 96, 24, 32, 12)
+    E_RATIOS = (1.0, 0.8, 0.8, 1.0, 0.8, 1.0)
+    TAU_MULT = (1.0, 1.0, 2.0, 2.0, 2.0, 2.0)
+    THR_SHIFT = (0.0, 0.0, -4.0, -4.0, -4.0, -6.0)
+    # (pre layer, post layer): 连接相对概率、延迟、初始权重范围。
+    LINKS = {
+        (0, 1): (0.22, 1, (0.9, 1.0)),
+        (1, 1): (0.10, 1, (0.5, 0.9)),
+        (1, 2): (0.18, 2, (0.7, 1.0)),
+        (1, 3): (0.16, 1, (0.6, 0.9)),
+        (1, 4): (0.14, 1, (0.2, 0.5)),
+        (1, 5): (0.10, 2, (0.6, 0.9)),
+        (2, 1): (0.12, 2, (0.3, 0.6)),
+        (2, 2): (0.10, 1, (0.2, 0.4)),
+        (3, 5): (0.25, 1, (0.9, 1.0)),
+        (4, 2): (0.08, 2, (0.2, 0.4)),
+        (4, 4): (0.10, 1, (0.1, 0.25)),
+    }
+    BY_PRE = {
+        0: ((0, 1),),
+        1: ((1, 1), (1, 2), (1, 3), (1, 4), (1, 5)),
+        2: ((2, 1), (2, 2)),
+        3: ((3, 5),),
+        4: ((4, 2), (4, 4)),
+        5: (),
+    }
+
+    def __init__(self, n=300000, fanout=64, device='cuda', dtype=torch.float64,
+                 seed=730, block=8192, plasticity=True, max_delay=2):
+        self.n, self.f = int(n), int(fanout)
+        self.device = torch.device(device)
+        self.dtype = dtype
+        self.block = int(block)
+        self.plasticity_enabled = bool(plasticity)
+        self.max_delay = int(max_delay)
+        self.t = 0
+        self.gen = torch.Generator(device=self.device)
+        self.gen.manual_seed(int(seed))
+        self.sizes = self._sizes(self.n)
+        self.starts = [0]
+        for s in self.sizes:
+            self.starts.append(self.starts[-1] + s)
+        self.layer = torch.empty(self.n, dtype=torch.int8, device=self.device)
+        self.ntype = torch.empty(self.n, dtype=torch.int8, device=self.device)  # 1=E, 0=I
+        for lay in range(6):
+            a, b = self.starts[lay:lay + 2]
+            self.layer[a:b] = lay
+            ne = int(round((b - a) * self.E_RATIOS[lay]))
+            self.ntype[a:a + ne] = 1
+            self.ntype[a + ne:b] = 0
+        self._init_neurons()
+        self._init_topology()
+        self.pending_exc = torch.zeros((self.max_delay, self.n), dtype=self.dtype, device=self.device)
+        self.pending_inh = torch.zeros_like(self.pending_exc)
+        self.history = torch.zeros((100, self.n), dtype=torch.uint8, device=self.device)
+        self.persistent_bytes = self._persistent_bytes()
+        self.total_fired = 0
+        self.total_released = 0
+
+    @staticmethod
+    def _sizes(n):
+        import numpy as np
+        raw = np.asarray(NativeEventCore.BASE_SIZES, dtype=np.float64)
+        raw = raw / raw.sum() * n
+        out = np.floor(raw).astype(np.int64)
+        rem = int(n - out.sum())
+        order = np.argsort(-(raw - out))
+        for i in order[:rem]:
+            out[i] += 1
+        return [int(x) for x in out]
+
+    def _rand(self, shape, dtype=None):
+        return torch.rand(shape, dtype=dtype or self.dtype, device=self.device, generator=self.gen)
+
+    def _randint(self, low, high, shape, dtype=torch.int64):
+        return torch.randint(low, high, shape, dtype=dtype, device=self.device, generator=self.gen)
+
+    def _init_neurons(self):
+        n, dev, dt = self.n, self.device, self.dtype
+        self.v_leak = -70.0
+        self.v_reset = -65.0
+        self.e_inh = -75.0
+        self.refrac_dur = 1
+        self.delta_quiet_exc = 6.0
+        self.jump_quiet_exc = 3.0
+        self.offset_ratio = 1.2
+        self.offset_margin = 1.0
+        self.offset_gain = 0.8
+        self.g_quiet_thr = 0.5
+        self.hyst_margin = 2.0
+        self.g_coexist_max = 2.5
+        self.exc_hold_v = 2.0
+        self.exc_hold_steps = 8
+        self.trace_inc_n = 0.2
+        self.trace_post_mod_n = 1.1
+        self.trace_post_add_n = 0.05
+        self.v_min, self.v_max = -90.0, 30.0
+        self.g_max, self.trace_max_n = 6.0, 2.0
+        self.theta_min, self.theta_max = -60.0, -40.0
+        self.k_leak = torch.empty(n, dtype=dt, device=dev)
+        self.k_inh = torch.empty_like(self.k_leak)
+        self.k_quiet = torch.empty_like(self.k_leak)
+        self.v_thr0 = torch.empty_like(self.k_leak)
+        for lay in range(6):
+            a, b = self.starts[lay:lay + 2]
+            tau = 35.0 * self.TAU_MULT[lay] * (0.8 + 0.4 * self._rand((b - a,)))
+            self.k_leak[a:b] = 1.0 - torch.exp(-1.0 / tau)
+            self.k_inh[a:b] = 1.0 - math.exp(-1.0 / 6.0)
+            self.k_quiet[a:b] = 1.0 - math.exp(-1.0 / 200.0)
+            self.v_thr0[a:b] = -52.0 + self.THR_SHIFT[lay] + (-3.0 + 6.0 * self._rand((b - a,)))
+        self.k_trace = 1.0 - math.exp(-1.0 / 20.0)
+        self.v_exc = torch.full_like(self.k_leak, self.v_leak)
+        self.v_quiet = torch.full_like(self.k_leak, self.v_leak)
+        self.g_inh = torch.zeros_like(self.k_leak)
+        self.trace_n = torch.zeros_like(self.k_leak)
+        self.theta = self.v_thr0.clone()
+        self.refrac = torch.zeros(n, dtype=torch.long, device=dev)
+        self.state = torch.full((n,), STATE_QUIET, dtype=torch.long, device=dev)
+        self.v_at_spike = torch.full_like(self.k_leak, self.v_reset)
+        self.last_spike = torch.full((n,), -10 ** 9, dtype=torch.long, device=dev)
+
+    def _init_topology(self):
+        n, f, dev, dt = self.n, self.f, self.device, self.dtype
+        self.post = torch.empty((n, f), dtype=torch.int32, device=dev)
+        self.delay = torch.ones((n, f), dtype=torch.uint8, device=dev)
+        self.w = torch.zeros((n, f), dtype=dt, device=dev)
+        self.alive = torch.zeros((n, f), dtype=torch.bool, device=dev)
+        self.trace_s = torch.zeros((n, f), dtype=dt, device=dev)
+        pre_ids = torch.arange(n, dtype=torch.long, device=dev)
+        for lay in range(6):
+            a, b = self.starts[lay:lay + 2]
+            links = self.BY_PRE[lay]
+            if not links:
+                self.post[a:b] = torch.arange(a, b, dtype=torch.int32, device=dev)[:, None]
+                continue
+            self.alive[a:b] = True
+            probs = [self.LINKS[k][0] for k in links]
+            total = sum(probs)
+            u = self._rand((b - a, f), dtype=torch.float32)
+            target = torch.empty((b - a, f), dtype=torch.int8, device=dev)
+            acc = 0.0
+            for j, key in enumerate(links):
+                nxt = acc + probs[j] / total
+                if j == len(links) - 1:
+                    mask = u >= acc
+                else:
+                    mask = (u >= acc) & (u < nxt)
+                target[mask] = key[1]
+                acc = nxt
+            tlow = torch.empty((b - a, f), dtype=torch.int32, device=dev)
+            thigh = torch.empty_like(tlow)
+            for key in links:
+                to = key[1]
+                mask = target == to
+                cnt = int(mask.sum())
+                if cnt:
+                    lo, hi = self.starts[to:to + 2]
+                    self.post[a:b][mask] = self._randint(lo, hi, (cnt,), dtype=torch.int32)
+                    tlow[mask] = lo
+                    thigh[mask] = hi
+                    self.delay[a:b][mask] = self.LINKS[key][1]
+                    wr = self.LINKS[key][2]
+                    self.w[a:b][mask] = wr[0] + (wr[1] - wr[0]) * self._rand((cnt,))
+            # 自环只允许显式侧向通路之外的占位不存在；本压力拓扑统一去掉自环。
+            pre = pre_ids[a:b, None]
+            self_hit = self.post[a:b] == pre
+            wrapped = tlow + (self.post[a:b] - tlow + 1) % (thigh - tlow)
+            self.post[a:b] = torch.where(self_hit, wrapped, self.post[a:b])
+            del u, target, tlow, thigh
+        sign = torch.where(self.ntype.bool(), 1.0, -1.0).to(dt)[:, None]
+        self.w *= sign
+        # 初始权重下限即合法 E/I 区间，L5 alive=False 的零边永不参加运算。
+        self.k_e = 1.0 - math.exp(-1.0 / 30.0)
+        self.trace_inc_s = 0.2
+        self.post_mod_s = 1.1
+        self.post_add_s = 0.05
+        self.trace_max_s = 2.0
+        self.trace_drop = 1e-6
+        self.stdp_window = 12
+        self.lr_stdp = 0.5
+        self.a_plus = 0.01
+        self.a_minus = 0.012
+        self.tau_plus = 20.0
+        self.tau_minus = 20.0
+
+    def _persistent_bytes(self):
+        names = ('layer', 'ntype', 'k_leak', 'k_inh', 'k_quiet', 'v_thr0', 'v_exc',
+                 'v_quiet', 'g_inh', 'trace_n', 'theta', 'refrac', 'state', 'v_at_spike',
+                 'last_spike', 'post', 'delay', 'w', 'alive', 'trace_s', 'pending_exc',
+                 'pending_inh', 'history')
+        return sum(int(getattr(self, k).numel() * getattr(self, k).element_size()) for k in names)
+
+    def _clamp_neurons(self):
+        self.v_exc = torch.nan_to_num(self.v_exc, nan=self.v_leak, posinf=self.v_leak, neginf=self.v_leak)
+        self.v_quiet = torch.nan_to_num(self.v_quiet, nan=self.v_leak, posinf=self.v_leak, neginf=self.v_leak)
+        self.g_inh = torch.nan_to_num(self.g_inh, nan=0.0, posinf=0.0, neginf=0.0)
+        self.trace_n = torch.nan_to_num(self.trace_n, nan=0.0, posinf=0.0, neginf=0.0)
+        self.theta = torch.nan_to_num(self.theta, nan=-52.0, posinf=-52.0, neginf=-52.0)
+        self.v_exc.clamp_(self.v_min, self.v_max)
+        self.v_quiet.clamp_(self.v_min, self.v_max)
+        self.g_inh.clamp_(0.0, self.g_max)
+        self.trace_n.clamp_(0.0, self.trace_max_n)
+        self.theta.clamp_(self.theta_min, self.theta_max)
+        self.refrac.clamp_(min=0)
+
+    def lif_step(self, exc, inh):
+        exc = torch.nan_to_num(exc.to(self.dtype), nan=0.0)
+        inh = torch.nan_to_num(inh.to(self.dtype), nan=0.0)
+        ref = self.refrac > 0
+        act = ~ref
+        self.refrac = torch.where(ref, self.refrac - 1, self.refrac)
+        v_ref = self.v_exc + (self.v_leak - self.v_exc) * self.k_leak
+        v = self.v_exc + (self.v_leak - self.v_exc) * self.k_leak + exc
+        g = (self.g_inh + inh) * (1.0 - self.k_inh)
+        v = v - g * (v - self.e_inh)
+        vq = self.v_quiet + (self.v_leak - self.v_quiet) * self.k_quiet
+        st0 = self.state
+        st = st0
+        cond = act & (st0 == STATE_QUIET) & (v - vq >= self.delta_quiet_exc)
+        v = torch.where(cond, torch.maximum(v, vq + self.jump_quiet_exc), v)
+        st = torch.where(cond, STATE_EXCITED, st)
+        exc_drive = torch.clamp(v - vq, min=0.0)
+        inh_drive = g * torch.clamp(v - self.e_inh, min=0.0)
+        cond = act & (st0 == STATE_EXCITED) & (inh_drive > self.offset_ratio * exc_drive + self.offset_margin)
+        v = torch.where(cond, v - self.offset_gain * inh_drive, v)
+        st = torch.where(cond, STATE_INHIBITED, st)
+        cond = act & (st0 == STATE_INHIBITED) & (g <= self.g_quiet_thr) & (v <= vq + self.hyst_margin)
+        st = torch.where(cond, STATE_QUIET, st)
+        g = torch.where(cond, torch.minimum(g, torch.full_like(g, self.g_quiet_thr)), g)
+        cond = act & (st == STATE_EXCITED) & (g > self.g_coexist_max)
+        st = torch.where(cond, STATE_INHIBITED, st)
+        cond = act & (st == STATE_INHIBITED) & (g < self.g_quiet_thr) & (v - vq > self.delta_quiet_exc)
+        st = torch.where(cond, STATE_EXCITED, st)
+        cond = (act & (st == STATE_EXCITED) & (g < self.g_quiet_thr) & (v - vq < self.exc_hold_v)
+                & ((self.t - self.last_spike) > self.exc_hold_steps))
+        st = torch.where(cond, STATE_QUIET, st)
+        v = torch.where(ref, v_ref, v)
+        g = torch.where(ref, self.g_inh, g)
+        vq = torch.where(ref, self.v_quiet, vq)
+        st = torch.where(ref, st0, st)
+        fired = act & (st == STATE_EXCITED) & (v >= self.theta)
+        self.v_at_spike = torch.where(fired, v, self.v_at_spike)
+        self.v_exc = torch.where(fired, self.v_reset, v)
+        self.refrac = torch.where(fired, self.refrac_dur, self.refrac)
+        self.last_spike = torch.where(fired, self.t, self.last_spike)
+        self.v_quiet, self.g_inh, self.state = vq, g, st
+        pre = exc > 0.0
+        self.trace_n = torch.where(pre, self.trace_n + self.trace_inc_n, self.trace_n)
+        self.trace_n = torch.where(fired, self.trace_n * self.trace_post_mod_n + self.trace_post_add_n, self.trace_n)
+        self.trace_n *= (1.0 - self.k_trace)
+        self._clamp_neurons()
+        return fired
+
+    def _plasticity(self, spike):
+        if not self.plasticity_enabled:
+            return 0
+        changed = 0
+        for a in range(0, self.n, self.block):
+            b = min(self.n, a + self.block)
+            post = self.post[a:b].long()
+            alive = self.alive[a:b]
+            pre_f = spike[a:b, None]
+            post_f = spike[post]
+            tr = self.trace_s[a:b]
+            tr = torch.where(pre_f, tr + self.trace_inc_s, tr)
+            tr = torch.where(post_f, tr * self.post_mod_s + self.post_add_s, tr)
+            tr = (tr * (1.0 - self.k_e)).clamp_(0.0, self.trace_max_s)
+            tr = torch.where((tr <= self.trace_drop) & ~pre_f & ~post_f, 0.0, tr)
+            self.trace_s[a:b] = torch.where(alive, tr, 0.0)
+            pre_t = self.last_spike[a:b, None]
+            post_t = self.last_spike[post]
+            dt = post_t - pre_t
+            post_gate = self.trace_n[post] > 0.01
+            mask = alive & (pre_t > -10 ** 8) & (post_t > -10 ** 8) & (dt.abs() <= self.stdp_window) & post_gate
+            if not bool(mask.any()):
+                continue
+            d = dt[mask].to(self.dtype)
+            dw = torch.where(d > 0, self.lr_stdp * self.a_plus * torch.exp(-d / self.tau_plus),
+                             torch.where(d < 0, -self.lr_stdp * self.a_minus * torch.exp(d / self.tau_minus), 0.0))
+            old = self.w[a:b][mask]
+            new = old + dw
+            exc_type = self.ntype[a:b, None].expand_as(self.w[a:b])[mask].bool()
+            new = torch.where(exc_type, new.clamp(0.001, 1.0), new.clamp(-1.0, -0.02))
+            self.w[a:b][mask] = new
+            changed += int(mask.sum())
+        return changed
+
+    def _homeostatic_threshold(self):
+        if self.t <= 0 or (self.t + 9) % 10 != 0:
+            return
+        samples = min(100, self.t + 1)
+        if samples < 10:
+            return
+        rate = self.history.sum(dim=0).to(self.dtype) / float(samples)
+        err = rate - 0.05
+        dtheta = 0.01 * err
+        dtheta = torch.where(rate > 0.25, dtheta * 2.0, dtheta)
+        self.theta = torch.where(err.abs() > 0.01, self.theta + dtheta, self.theta)
+        self.theta.clamp_(self.theta_min, self.theta_max)
+
+    def _emit(self, spike):
+        active = torch.nonzero(spike, as_tuple=False).flatten()
+        if active.numel() == 0:
+            return 0
+        post = self.post[active]
+        delay = self.delay[active].long() - 1
+        w = self.w[active]
+        alive = self.alive[active]
+        vpre = self.v_at_spike[active, None]
+        p_rel = (1.2 * (1.0 + torch.tanh((vpre + 52.0) / 6.0))).clamp(0.05, 0.95)
+        released = alive & (self._rand(w.shape, dtype=torch.float32) < 0.75) & (self._rand(w.shape, dtype=torch.float32) < p_rel)
+        src = w * released.to(self.dtype)
+        target = (self.t + delay + 1) % self.max_delay * self.n + post.long()
+        em = released & (src > 0)
+        im = released & (src < 0)
+        if bool(em.any()):
+            self.pending_exc.view(-1).scatter_add_(0, target[em], src[em])
+        if bool(im.any()):
+            self.pending_inh.view(-1).scatter_add_(0, target[im], -src[im])
+        return int(released.sum())
+
+    def step(self, drive_rate=0.0005, drive_amp=18.0, abort_rate=0.25):
+        idx = self.t % self.max_delay
+        exc = self.pending_exc[idx].clone()
+        inh = self.pending_inh[idx].clone()
+        self.pending_exc[idx].zero_()
+        self.pending_inh[idx].zero_()
+        if drive_rate > 0:
+            exc += (self._rand((self.n,), dtype=torch.float32) < drive_rate).to(self.dtype) * drive_amp
+        spike = self.lif_step(exc, inh)
+        self.history[self.t % 100] = spike
+        fired = int(spike.sum())
+        self.total_fired += fired
+        rate = fired / float(self.n)
+        if not bool(torch.isfinite(self.v_exc).all() and torch.isfinite(self.v_quiet).all() and torch.isfinite(self.g_inh).all()):
+            return {'ok': False, 'reason': 'nonfinite', 'fired': fired, 'rate': rate}
+        if rate > abort_rate:
+            return {'ok': False, 'reason': 'activity_abort', 'fired': fired, 'rate': rate}
+        changed = self._plasticity(spike)
+        released = self._emit(spike)
+        self.total_released += released
+        self._homeostatic_threshold()
+        self.t += 1
+        return {'ok': True, 'fired': fired, 'rate': rate, 'released': released, 'stdp_changed': changed}
+
+    def state_counts(self):
+        return [int((self.state == k).sum()) for k in (STATE_QUIET, STATE_EXCITED, STATE_INHIBITED)]

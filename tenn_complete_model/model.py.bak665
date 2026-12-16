@@ -1,0 +1,503 @@
+# -*- coding: utf-8 -*-
+"""
+model.py —— 完整 TENN 总装（感知→概念→记忆→注意→推理→重放→输出 闭环）
+
+职责：
+    把冻结基座与上层认知（感知/概念/工作记忆/注意/推理/重放钩子/扩展
+    可塑性/四路输出）按固定顺序接成闭环。每一拍真实更新所有相关状态：
+      1. 感知事件形成（外部原始信号 → 事件）
+      2. 注意竞争（新异/显著/目标/冲突 → 连续增益）
+      3. 全模型门控（各门增益真实计算）
+      4. 内生通路竞争（流量/能量/量子释放）
+      5. 事件注入（外生事件 × 模态增益 × 输入门 × 通路放行；
+         内生事件 = 工作记忆刷新 + 回忆线索 + 推理结论 + 复核注入）
+      6. 基座 forward（真实脉冲动力学全链路）
+      7. 重放钩子（巩固/冲突复核/推理修正）
+      8. 概念形成与绑定（真实共现）
+      9. 工作记忆更新（保持/刷新/竞争/遗忘）
+     10. 推理柱推进（假设→验证→结论，证据来自概念账本）
+     11. 扩展可塑性（迹/时序因果/门控固化/延迟信用/稳态/修剪）
+     12. 输出执行（门控放行后产出语言/语音/音频/图像文件）
+    禁止模块各自为政：全部状态经由 model 共享引用逐拍互读互写。
+
+本文件不是什么：
+    - 不是验证台：所有机制真实回写并被下一拍读取；
+    - 不是脚手架：脚手架只在 main.py（注入输入与打印观测）。
+
+✅ 保留（基座全部已验证机制 + 台账 E-02/G-03/H-01 规律）
+➕ 新增（推导依据：各上层模块的文件头已注明）
+"""
+
+import os
+
+import numpy as np
+
+from base_memory import BaseMemoryCore
+from perception import PerceptionLayer, TXT_BASE, TXT_N, VIS_BASE, AUD_BASE, VIS_N, AUD_N
+from concept import ConceptFormation
+from working_memory import WorkingMemory
+from reasoning import ReasoningEngine
+from attention import AttentionScheduler
+from gating import FullGating
+from pathway import FullPathwayScheduler
+from plasticity import FullPlasticity
+from replay import FullReplay
+from output_language import LanguageOutput
+from output_speech import SpeechOutput
+from output_audio import AudioOutput
+from output_vision import VisionOutput
+
+
+def _djb2(s):
+    """确定性字符串哈希（跨进程稳定）。"""
+    h = 5381
+    for ch in str(s):
+        h = ((h * 33) + ord(ch)) & 0x7FFFFFFF
+    return h
+
+
+class TENNModel:
+    """完整 TENN 总装：视听说闭环 + 概念/记忆/推理/输出。"""
+
+    def __init__(self, out_dir='outputs', seed=None, core_overrides=None):
+        self.out_dir = out_dir
+        os.makedirs(out_dir, exist_ok=True)
+        # core_overrides 仅扩容量（layer_sizes/连接上限/并发槽位），中心动力学规则不变；
+        # None 时与冻结基线完全一致。
+        self.core = BaseMemoryCore(overrides=core_overrides, seed=seed)
+        self.perception = PerceptionLayer({})
+        self.concept = ConceptFormation(self.core, {})
+        self.wm = WorkingMemory(self.core, self.perception, {})
+        self.attention = AttentionScheduler({}, self.core.rng)
+        self.gating = FullGating(self.core, {})
+        self.gating.bind_concept_manager(self.concept)
+        self.pathway = FullPathwayScheduler({}, self.core.rng)
+        self.plasticity = FullPlasticity({})
+        self.concept.bind_plasticity(self.plasticity)
+        self.replay = FullReplay(self.core, self.concept, self.plasticity, {})
+        self.reasoning = ReasoningEngine({}, self.core.rng)
+        self.lang = LanguageOutput({})
+        self.speech = SpeechOutput({})
+        self.audio_out = AudioOutput({})
+        self.vision_out = VisionOutput({})
+        self.wm.bind_concept_manager(self.concept)
+        # ---- 运行状态 ----
+        self.t = 0
+        self.last_question_tokens = []
+        self.question_active = False
+        self.internal_on = True               # 巩固期关闭内生注入 → 真实静默
+        self.gate_overrides = {}              # 扰动验收：门控覆写
+        self.seen_sources = set()
+        self.queried_audio_tags = ['low', 'onset']
+        self.last_conclusion = None
+        self.produced_for = set()
+        self.credit_step = None
+        self.credit_value = 0
+        self.log = []
+        self.external = {}
+
+    # ------------------------------------------------------------------ #
+    def step(self, t, external):
+        """完整一拍（固定顺序，全模块真实互读互写）。"""
+        self.t = int(t)
+        self.external = dict(external or {})
+        # (1) 感知事件形成
+        events = self.perception.process(self.t, external)
+        # (1.5) 提问检测 / 命名学习 / 查询音频标签跟踪（真实事件驱动）
+        txt_tokens = [e['source_id'] for e in events if e['modality'] == 'text']
+        if txt_tokens:
+            if 'which' in txt_tokens and 'matches' in txt_tokens:
+                self.last_question_tokens = list(txt_tokens)
+                self.question_active = True
+                for slot in self.wm.slots:      # 新问题到来：解除旧目标保护
+                    slot['goal'] = False
+            for cid in self.concept.active_concepts():
+                for tok in txt_tokens:
+                    self.lang.learn_name(self.t, cid, tok)
+        aud_tags = [tg for e in events if e['modality'] == 'audio'
+                    for tg in e['tags'] if tg in ('low', 'mid', 'high')]
+        if aud_tags:
+            self.queried_audio_tags = list(set(aud_tags))
+        # (2) 注意竞争（真实信号 → 连续增益）
+        novelty, salience = self._modality_signals(events)
+        goals = {'thought': 1.0 if (self.question_active and self.last_conclusion is None) else 0.0,
+                 'recall': 1.0 if self._recall_requested() else 0.0,
+                 'text': 0.6 if self.question_active else 0.0}
+        att_gains = self.attention.step(self.t, {
+            'novelty': novelty, 'salience': salience, 'goal_priority': goals,
+            'conflict': bool(self.concept.conflict_concepts())})
+        # (3) 全模型门控（各门真实增益）
+        per_mod_strength = {'vis': sum(e['intensity'] for e in events if e['modality'] == 'vision'),
+                            'aud': sum(e['intensity'] for e in events if e['modality'] == 'audio'),
+                            'txt': sum(e['intensity'] for e in events if e['modality'] == 'text')}
+        for key in ('vis', 'aud', 'txt'):
+            self.gating.input_gate(key, [per_mod_strength[key]])
+        # 推理门：推理柱活跃 / 提问待答 → 连续增益（真实计算，被推理柱逐拍读取）
+        reason_signal = 1.0 if (self.question_active or self.reasoning.stage != 'idle') else 0.0
+        self.gating.reasoning_gate([reason_signal])
+        # 记忆读写门：绑定证据与回忆请求强度 → 连续增益
+        self.gating.memory_write_gate([float(len(self.concept.active_concepts()))])
+        self.gating.memory_read_gate([float(self._recall_requested())])
+        self.gating.concept_bind_gate([float(len(self.concept.active_concepts())) * 0.5])
+        # 门控覆写（扰动验收）：在门控计算后、下游读取前生效
+        for k, v in self.gate_overrides.items():
+            self.gating.gains[k] = v
+        # (4) 内生通路竞争
+        traffic = {'p_in_vis': per_mod_strength['vis'], 'p_in_aud': per_mod_strength['aud'],
+                   'p_in_txt': per_mod_strength['txt'],
+                   'p_recall': float(self._recall_requested()),
+                   'p_thought': float(self.reasoning.stage != 'idle'),
+                   'p_out_vis': float(self._output_requested('vis')),
+                   'p_out_aud': float(self._output_requested('aud')),
+                   'p_out_speech': float(self._output_requested('speech')),
+                   'p_out_lang': float(self._output_requested('lang'))}
+        mean_w = {'p_out_vis': self._mean_link_w(self.plasticity.output_links),
+                  'p_out_aud': 0.5, 'p_out_speech': 0.5, 'p_out_lang': 0.5}
+        self.pathway.step(self.t, traffic, mean_w)
+        # (5) 内生事件（工作记忆刷新 / 回忆线索 / 推理结论 / 复核注入）
+        internal_events = []
+        if self.internal_on:
+            internal_events += self.wm.refresh_events(self.t)
+            internal_events += self._recall_events()
+            internal_events += self.replay.consume_revision_events()
+        concl_ev = self._conclusion_events()
+        if concl_ev:
+            internal_events += concl_ev
+        # (6) 事件注入：外生（模态增益×输入门×通路放行）+ 内生（读门/思考门×通路）
+        l0_map = {}
+        total_int = 0.0
+        for e in events:
+            mod = e['modality']
+            pw_name = {'vision': 'p_in_vis', 'audio': 'p_in_aud', 'text': 'p_in_txt'}[mod]
+            if not self.pathway.release(pw_name, v_pre=-50.0):
+                continue
+            mod_key = {'vision': 'vis', 'audio': 'aud', 'text': 'txt'}[mod]
+            gain = att_gains.get(mod, 0.1) * self.gating.gains['in_' + mod_key]
+            if gain <= 0.02:
+                continue
+            cnt = 1 + (1 if e['intensity'] >= 0.5 else 0)
+            base = {'vision': VIS_BASE, 'audio': AUD_BASE, 'text': TXT_BASE}[mod]
+            self._spread_inject(l0_map, base, int(e['channel']), cnt, mod)
+            total_int += e['intensity']
+        for e in internal_events:
+            if e.get('source_id', '').startswith('recall'):
+                if not self.pathway.release('p_recall', v_pre=-50.0):
+                    continue
+                gain = att_gains.get('recall', 0.1) * self.gating.gains['mem_read']
+            elif e.get('source_id', '').startswith('conclusion'):
+                if not self.pathway.release('p_thought', v_pre=-50.0):
+                    continue
+                gain = att_gains.get('thought', 0.1) * self.gating.gains['reason']
+            else:
+                if not self.pathway.release('p_thought', v_pre=-50.0):
+                    continue
+                gain = att_gains.get('thought', 0.1) * self.gating.gains['mem_read']
+            if gain <= 0.02:
+                continue
+            rel = int(e['channel']) - TXT_BASE
+            self._spread_inject(l0_map, TXT_BASE, rel, 1, 'text')
+            total_int += e['intensity']
+        # (6.5) 在线/离线分时：新外生输入到达时中断进行中的离线重放
+        # （在线表征优先，重放让位；下一静默期按冷却重新触发）
+        if external and self.core.replay.replay_active:
+            self.core.replay.replay_active = False
+            self.core.replay.last_replay_end = self.t
+        # (7) 基座推进（真实动力学）
+        self.core.step_inject(self.t, l0_map, total_int)
+        self.core.forward()
+        # (8) 重放钩子（巩固/冲突复核/推理修正，真实片段）
+        self.replay.tick(self.t)
+        # (9) 概念形成与绑定（真实共现：传入事件近窗含历史时间戳）
+        self.concept.update(self.t, self.perception.recent_events(80))
+        # (10) 工作记忆更新
+        self.wm.update(self.t, self.concept)
+        self.wm.write_candidates(self.t, self.concept)
+        # (11) 推理柱推进（证据来自概念账本真实派生）
+        self._drive_reasoning()
+        # (12) 扩展可塑性（迹/门控固化/延迟信用/稳态/修剪）
+        self._drive_plasticity()
+        # (13) 输出执行（门控放行后真实产出）
+        self._drive_outputs()
+        # (14) 门控指标与日志
+        self.gating.update_metrics({
+            't': self.t, 'l1_rate': self._l1_rate(),
+            'e_rate': self._e_rate(), 'i_rate': self._i_rate(),
+            'stability': self.core.repr.current_stability(),
+            'replay_active': self.core.replay.replay_active})
+        self.log.append({'t': self.t, 'events': len(events), 'l0': len(l0_map),
+                         'clusters': len(self.core.clusters()),
+                         'concepts': len(self.concept.concepts),
+                         'stage': self.reasoning.stage})
+
+    # ------------------------------------------------------------------ #
+    def _spread_inject(self, l0_map, base, chan, cnt, mod):
+        """注入空间扩散：中心 2×cnt，±1 通道 cnt（与基座空间群体编码同规律）。"""
+        span = {'vision': VIS_N, 'audio': AUD_N, 'text': TXT_N}[mod]
+        for off, mult in ((0, 2), (-1, 1), (1, 1)):
+            cid = base + chan + off
+            if not (0 <= chan + off < span):
+                continue
+            l0_map[cid] = l0_map.get(cid, 0) + cnt * mult
+
+    def _modality_signals(self, events):
+        """新异度（新源计数）与显著度（强度合计）按模态统计。"""
+        novelty = {'vision': 0.0, 'audio': 0.0, 'text': 0.0}
+        salience = {'vision': 0.0, 'audio': 0.0, 'text': 0.0}
+        for e in events:
+            src = e['source_id']
+            if src not in self.seen_sources:
+                novelty[e['modality']] += 1.0
+                self.seen_sources.add(src)
+            salience[e['modality']] += e['intensity']
+        return novelty, salience
+
+    def _recall_requested(self):
+        sg = self.reasoning.pending_subgoal()
+        return bool(sg and sg['kind'] == 'recall_memory') or \
+            bool(self.concept.conflict_concepts())
+
+    def _output_requested(self, mod):
+        return self.last_conclusion is not None and \
+            self.t - self.last_conclusion.get('t', -10 ** 9) < 25
+
+    def _mean_link_w(self, store):
+        if not store:
+            return 0.5
+        return float(np.mean([r['w'] for r in store.values()]))
+
+    # ------------------------------------------------------------------ #
+    def _recall_events(self):
+        """回忆线索：待复核概念的名锚点注入（真实通路）。"""
+        sg = self.reasoning.pending_subgoal()
+        if not (sg and sg['kind'] == 'recall_memory'):
+            return []
+        evs = []
+        for cid in self.concept.active_concepts():
+            evs += self.wm.read_long_term(cid, self.t)
+        return evs
+
+    def _conclusion_events(self):
+        """推理结论 → 内生事件（获胜概念名锚点注入基座，1 拍内处理一次）。"""
+        concl = self.reasoning.last_conclusion
+        if concl is None or concl is getattr(self, '_processed_concl', None):
+            return []
+        if self.t - concl.get('t', -10 ** 9) > 2:
+            return []
+        self._processed_concl = concl
+        self.last_conclusion = concl
+        evs = []
+        winner = concl.get('winner')
+        if winner is not None:
+            info = self.concept.recall(winner)
+            name = (info or {}).get('name')
+            anchor = self.perception.text._anchor_of(name) if name else _djb2('w%d' % winner) % TXT_N
+            evs.append({'t': self.t, 'modality': 'text',
+                        'channel': TXT_BASE + anchor, 'intensity': 1.0,
+                        'source_id': 'conclusion_%d' % winner, 'tags': ['conclusion']})
+        # 结论 → 工作记忆（真实槽更新）
+        if winner is not None:
+            self.wm.set_goal(winner)
+            self.question_active = False
+        return evs
+
+    # ------------------------------------------------------------------ #
+    def _drive_reasoning(self):
+        """推理输入组装：前提 token / 候选概念 / 验证证据（真实账本派生）。"""
+        self.plasticity.step_clock(self.t)
+        # 候选 = 全部已知视觉概念（记忆调用，不限于当前刺激），按活性排序
+        # 候选 = 全部已知视觉概念（记忆调用），按属性分组去重：
+        # 每组保留查询证据最高的成员（概念分裂时取最可信者），再按证据降序
+        # 判别证据 = 音频共现 + 当前视觉区分共现（颜色等）：共享形状的对象可按颜色分开。
+        # 证据皆脉冲共现派生（evidence_for 饱和映射），不写权重、不改核心学习规则。
+        vtags = list(getattr(self, 'queried_vision_tags', []))
+        vw = float(getattr(self, 'reason_vision_weight', 1.0))
+        def _score(c):
+            ea = self.concept.evidence_for(c, 'audio', self.queried_audio_tags)
+            evv = self.concept.evidence_for(c, 'vision', vtags) if vtags else 0.0
+            return ea + vw * evv
+        groups = {}
+        for cid in sorted(self.concept.concepts.keys()):
+            info = self.concept.recall(cid)
+            if not (info and ('vision_shape' in info['attrs'] or 'vision' in info['attrs'])):
+                continue
+            sig = (info['attrs'].get('vision_shape'), info['attrs'].get('vision_color'))
+            ev = _score(cid)
+            if sig not in groups or ev > groups[sig][1]:
+                groups[sig] = (cid, ev)
+        cands = sorted([cid for cid, _e in groups.values()],
+                       key=lambda c: (-_score(c),
+                           -(self.concept.recall(c) or {}).get('activity', 0.0)))
+        if len(cands) >= 2:
+            mid = max(1, len(cands) // 2)
+            cand_a = cands[:mid]
+            cand_b = cands[mid:]
+        else:
+            cand_a = cands
+            cand_b = []
+        ev_a = sum(_score(c) for c in cand_a) / max(1, len(cand_a))
+        ev_b = sum(_score(c) for c in cand_b) / max(1, len(cand_b))
+        inputs = {
+            'premise': list(self.last_question_tokens) if self.question_active else [],
+            'goal': list(self.last_question_tokens) if self.question_active else [],
+            'subgoal': ['recall'] if self.reasoning.stage == 'subgoal' else [],
+            'hyp_a': cand_a, 'hyp_b': cand_b,
+            'verify': {'A': ev_a, 'B': ev_b},
+            'gate': self.gating.gains['reason'],
+        }
+        self.reasoning.step(self.t, inputs)
+        # 子目标执行：回忆子目标 → 请求基座真实重放
+        sg = self.reasoning.pending_subgoal()
+        if sg and sg['kind'] == 'recall_memory':
+            for cid in self.concept.active_concepts():
+                if self.replay.request_recall_replay(cid):
+                    break
+            self.reasoning.resume_from_subgoal()
+
+    # ------------------------------------------------------------------ #
+    def _drive_plasticity(self):
+        """扩展可塑性：迹登记 → 时序因果 → 门控固化 → 延迟信用 → 稳态/修剪。"""
+        fp = self.plasticity
+        # 迹登记：活跃概念 → 概念-集群连接 / 输出连接
+        for cid in self.concept.active_concepts():
+            info = self.concept.recall(cid)
+            for cl in (info or {}).get('cluster_ids', []):
+                fp.note_active(fp.concept_links, (cid, cl))
+                fp.grow_concept_link(cid, cl)
+        # 工作记忆槽-概念连接登记
+        for s, slot in enumerate(self.wm.slots):
+            if slot['content'] is not None and slot['trace'] > 0.1:
+                fp.note_active(fp.wm_links, (s, slot['content']))
+        # 推理假设-概念连接登记（按候选）
+        for side in ('A', 'B'):
+            for cid in self.reasoning.hyp_candidates.get(side, []):
+                cell = 0 + (0 if side == 'A' else 4)
+                fp.note_active(fp.reasoning_links, (cell, cid))
+        # 输出连接登记（结论存在时）
+        if self.last_conclusion is not None and self.t - self.last_conclusion.get('t', -99) < 10:
+            w = self.last_conclusion.get('winner')
+            if w is not None:
+                for ch in range(4):
+                    fp.note_active(fp.output_links, (w, ch))
+        fp.eligibility_step()
+        # 时序因果（工作记忆连接：槽激活与概念激活先后）
+        pre_times = {}
+        post_times = {}
+        for key, rec in fp.wm_links.items():
+            if rec['last_active'] == self.t:
+                post_times[key] = self.t
+                pre_times[key] = self.t - 2
+        fp.timing_causality(fp.wm_links, pre_times, post_times)
+        # 门控固化
+        fp.gate_consolidation(fp.concept_links, self.gating.gains['concept_bind'])
+        fp.gate_consolidation(fp.reasoning_links, self.gating.gains['reason'])
+        fp.gate_consolidation(fp.output_links, self.gating.gains.get('out_lang', 0.0))
+        # 延迟信用（环境成败 → 信用窗口内活跃迹）
+        if self.credit_step is not None and self.t == self.credit_step:
+            self.gating.set_credit(self.credit_value)
+            self.pathway.set_credit(self.credit_value)
+            fp.delayed_credit(self.credit_value,
+                              getattr(self, 'credit_gate_gain', 0.8))
+        if self.t > 0 and self.t % 20 == 0:
+            fp.homeostasis()
+        if self.t > 0 and self.t % 40 == 0:
+            fp.prune()
+
+    # ------------------------------------------------------------------ #
+    def _drive_outputs(self):
+        """输出执行：门控放行 + 通路放行 → 真实产出（文件/文本）。"""
+        concl = self.last_conclusion
+        if concl is None or concl.get('t') in self.produced_for:
+            return
+        if self.t - concl.get('t', -10 ** 9) < 4:
+            return
+        l5 = len(self.core.l5_fired_last())
+        signal = [l5 + 1.0]
+        langs = []
+        # 语言出口（输出门裁决；执行器是出口，不再叠加通路随机门槛）
+        gain_lang = self.gating.output_gate('lang', signal)
+        if gain_lang > 0.3:
+            text, tokens = self.lang.assemble(self.t, concl, self.concept,
+                                              self.last_question_tokens,
+                                              queried_tags=self.queried_audio_tags)
+            if text:
+                langs.append(text)
+                self.speech.synthesize(tokens,
+                                       os.path.join(self.out_dir, 'utterance.wav'))
+        # 听觉出口
+        gain_aud = self.gating.output_gate('aud', signal)
+        if gain_aud > 0.2:
+            evs = self.audio_out.build_events(concl, self.concept)
+            self.audio_out.synthesize(evs, os.path.join(self.out_dir, 'reply_tone.wav'))
+        # 视觉出口
+        gain_vis = self.gating.output_gate('vis', signal)
+        if gain_vis > 0.3:
+            winners = [concl.get('winner')] if concl.get('winner') is not None else []
+            self.vision_out.render(winners, self.concept,
+                                   os.path.join(self.out_dir, 'scene.pgm'))
+        self.produced_for.add(concl.get('t'))
+
+    # ------------------------------------------------------------------ #
+    def _l1_rate(self):
+        hist = list(self.core.flow.layer_rate_history[1])[-10:]
+        return float(np.mean(hist)) if hist else 0.0
+
+    def _e_rate(self):
+        n_e = n_f = 0
+        for n in self.core.neurons:
+            if n.ntype == 'E':
+                n_e += 1
+                n_f += int(n.spike)
+        return n_f / max(1, n_e)
+
+    def _i_rate(self):
+        n_i = n_f = 0
+        for n in self.core.neurons:
+            if n.ntype == 'I':
+                n_i += 1
+                n_f += int(n.spike)
+        return n_f / max(1, n_i)
+
+    # ------------------------------------------------------------------ #
+    # 扰动验收钩子（只读观测 + 真实病变写入）
+    # ------------------------------------------------------------------ #
+    def lesion_reentry(self, factor=0.3):
+        """切断/削弱记忆再入通路（L2→L1 核心突触，真实回写）。"""
+        n = 0
+        for s in self.core.topo.iter_synapses():
+            if s.from_layer == 2 and s.to_layer == 1:
+                s.w *= factor
+                n += 1
+        return n
+
+    def disable_autonomous_replay(self):
+        """关闭自主重放（真实参数变更）。"""
+        self.core.replay.min_silence = 10 ** 9
+        self.core.replay.cooldown = 10 ** 9
+
+    def set_gate_override(self, key, value):
+        self.gate_overrides[key] = float(value)
+
+    def perturb_links(self, store_name, factor):
+        store = {'concept': self.plasticity.concept_links,
+                 'wm': self.plasticity.wm_links,
+                 'reasoning': self.plasticity.reasoning_links,
+                 'output': self.plasticity.output_links}[store_name]
+        for rec in store.values():
+            rec['w'] = max(0.02, rec['w'] * factor)
+        return len(store)
+
+    def silence_inputs_after(self, t0):
+        """移除当前输入：t0 后外生注入清零（内部状态继续）。"""
+        self.silence_after = int(t0)
+
+    def run(self, n_steps, scenario, credit=None, internal_policy=None):
+        """连续运行：scenario(t) 返回外部输入；credit(t) 返回 (step, ±1)；
+        internal_policy(t) 控制内生注入开关（巩固期真实静默）。"""
+        self.silence_after = getattr(self, 'silence_after', 10 ** 9)
+        for t in range(int(n_steps)):
+            if internal_policy is not None:
+                self.internal_on = bool(internal_policy(t))
+            ext = scenario(t) if t < self.silence_after else {}
+            if credit is not None and credit(t, self) is not None:
+                self.credit_step, self.credit_value = credit(t, self)
+            self.step(t, ext)

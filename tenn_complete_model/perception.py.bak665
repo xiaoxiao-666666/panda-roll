@@ -1,0 +1,389 @@
+# -*- coding: utf-8 -*-
+"""
+perception.py —— 视听说感知事件层（前端编码，不是中心）
+
+职责：
+    把外部原始信号整理成 TENN 感知事件流（事件时间 / 来源模态 / 强度 /
+    身份候选 / 时间戳），并映射为基座 L0 神经元通道的脉冲注入。
+    视觉：图像→连通区域→边缘/形状/运动特征→区域事件；
+    听觉：波形→包络/起始点/节律/音高→声源事件；
+    语言/文本：语义单元→共现锚点→文本事件。
+
+本文件不是什么：
+    - 不是中心大脑：编码结果只能作为事件进入基座 L0，由基座门控与延迟
+      队列消费；本层不产生最终答案、不改写中心表征；
+    - 不是外部教师：文本锚点是前端共现统计，只做通道选择，不标注目标。
+
+✅ 保留（台账 L40 负结果：连续 64-bin 值映射失败/污染 → 感知编码必须走
+    脉冲事件而非连续值表征；F-04：全时段矩阵表征与事件驱动红线冲突）
+➕ 新增（推导依据：C-02 事件驱动 + 空间群体编码有益规律 → 多模态事件
+    统一为「通道 + 强度 + 身份候选」的 L0 注入格式）
+"""
+
+import math
+from collections import deque
+
+import numpy as np
+
+# ---- L0 通道布局（基座 L0 共 64 神经元：视 24 / 听 20 / 文本 20） ----
+VIS_BASE = 0
+VIS_N = 24
+AUD_BASE = 24
+AUD_N = 20
+TXT_BASE = 44
+TXT_N = 20
+
+
+class VisionEncoder:
+    """图像 → 连通区域 → 形状/位置/运动特征 → 区域事件。"""
+
+    def __init__(self, params=None):
+        p = {} if params is None else params
+        self.H = int(p.get('vis_h', 16))          # 图像高度 | 像素 | 16
+        self.W = int(p.get('vis_w', 16))          # 图像宽度 | 像素 | 16
+        self.fill_square_min = float(p.get('fill_square_min', 0.85))  # 方形判定填充率 | 0.85
+        self.fill_circle_max = float(p.get('fill_circle_max', 0.82))  # 圆形判定填充率 | 0.82
+        self.circ_circle_min = float(p.get('circ_circle_min', 0.45))  # 圆形闭合度下限 | 0.45（裂缝周长口径实测圆≈0.47-0.53）
+        self.motion_thresh = float(p.get('motion_thresh', 0.0))       # 运动差阈值 | 像素值
+        self.prev_frame = None
+        self.region_counter = 0
+
+    # ------------------------------------------------------------------ #
+    def _regions(self, frame):
+        """连通区域划分：BFS 显式遍历（颜色标签图）。"""
+        h, w = frame.shape
+        seen = np.zeros((h, w), dtype=bool)
+        regions = []
+        for y in range(h):
+            for x in range(w):
+                if seen[y, x] or frame[y, x] == 0:
+                    continue
+                label = frame[y, x]
+                stack = [(y, x)]
+                seen[y, x] = True
+                cells = []
+                while stack:
+                    cy, cx = stack.pop()
+                    cells.append((cy, cx))
+                    for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        ny, nx = cy + dy, cx + dx
+                        if 0 <= ny < h and 0 <= nx < w and not seen[ny, nx] \
+                                and frame[ny, nx] == label:
+                            seen[ny, nx] = True
+                            stack.append((ny, nx))
+                if len(cells) >= 3:
+                    regions.append(cells)
+        return regions
+
+    # ------------------------------------------------------------------ #
+    def _region_features(self, cells):
+        """区域特征：质心 / 面积 / 填充率 + 四类几何特征（角点/边数/曲率/闭合度）。
+
+        形状判别升级（前端几何描述符层级，纯像素统计，无对象名标签）：
+        - 角点数量 corner_n：凸包顶点外角 ≥45° 计数（圆≈0，三角≈3，菱形≈4）；
+        - 边数统计 edge_n：闭合多边形边数（=角点数）+ 直线度残差校验；
+        - 曲率分布 curv_peak：最大外角分桶前的原始角度（度）；
+        - 轮廓闭合度 circularity：4π·area/perimeter²（圆高、多边形低）。
+        分类：角点数主导，闭合度做圆/多边形分野，填充率只兜底。"""
+        ys = [c[0] for c in cells]
+        xs = [c[1] for c in cells]
+        cy = float(np.mean(ys))
+        cx = float(np.mean(xs))
+        area = float(len(cells))
+        bh = (max(ys) - min(ys)) + 1
+        bw = (max(xs) - min(xs)) + 1
+        fill = area / max(1.0, bh * bw)
+        # ---- 四类几何特征 ----
+        cell_set = set(cells)
+        perim = self._crack_perimeter(cell_set)
+        circ = 4.0 * math.pi * area / max(1.0, perim * perim)
+        hull = self._convex_hull([(x, y) for (y, x) in cells])
+        corners = self._hull_corners(hull)          # [(x, y, 外角deg)]
+        corner_n = len(corners)
+        edge_n = corner_n if corner_n >= 3 else 0
+        curv_peak = max((a for (_x, _y, a) in corners), default=0.0)
+        # ---- 形状分类：角点数主导 + 闭合度圆/多边形分野 + 填充率兜底 ----
+        shape = self._classify_shape(corner_n, circ, fill)
+        return {'cy': cy, 'cx': cx, 'area': area, 'fill': fill, 'shape': shape,
+                'bbox': (int(min(ys)), int(min(xs)), int(max(ys)), int(max(xs))),
+                'corner_n': corner_n, 'edge_n': edge_n,
+                'curv_peak': round(curv_peak, 1),
+                'circularity': round(circ, 4), 'perimeter': perim}
+
+    # ------------------------------------------------------------------ #
+    def _crack_perimeter(self, cell_set):
+        """裂缝周长：掩码胞元与外部的相邻边计数（4 邻域，纯集合运算）。"""
+        n = 0
+        for (y, x) in cell_set:
+            for d in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                if (y + d[0], x + d[1]) not in cell_set:
+                    n += 1
+        return n
+
+    # ------------------------------------------------------------------ #
+    def _convex_hull(self, pts):
+        """Andrew 单调链凸包（纯 Python，无第三方封装）。"""
+        pts = sorted(set(pts))
+        if len(pts) <= 2:
+            return pts
+
+        def cross(o, a, b):
+            return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+        lower = []
+        for p in pts:
+            while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+                lower.pop()
+            lower.append(p)
+        upper = []
+        for p in reversed(pts):
+            while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+                upper.pop()
+            upper.append(p)
+        return lower[:-1] + upper[:-1]
+
+    # ------------------------------------------------------------------ #
+    def _hull_corners(self, hull):
+        """凸包顶点外角：相邻边向量夹角 ≥45° 的顶点（角点数量与曲率峰来源）。"""
+        n = len(hull)
+        if n < 3:
+            return [(p[0], p[1], 0.0) for p in hull]
+        corners = []
+        for i in range(n):
+            ax, ay = hull[i - 1]
+            bx, by = hull[i]
+            cx2, cy2 = hull[(i + 1) % n]
+            v1 = (ax - bx, ay - by)
+            v2 = (cx2 - bx, cy2 - by)
+            n1 = math.hypot(*v1) + 1e-9
+            n2 = math.hypot(*v2) + 1e-9
+            cosv = (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)
+            cosv = max(-1.0, min(1.0, cosv))
+            ang = math.degrees(math.acos(cosv))
+            if ang >= 45.0:
+                corners.append((bx, by, ang))
+        return corners
+
+    # ------------------------------------------------------------------ #
+    def _classify_shape(self, corner_n, circ, fill):
+        """形状判定：角点数主导，闭合度做圆/多边形分野，填充率只兜底。"""
+        if corner_n >= 5 and circ >= self.circ_circle_min:
+            return 'circle'                       # 浅角多顶点 + 高闭合度 = 圆
+        if corner_n <= 1 and circ >= self.circ_circle_min:
+            return 'circle'                       # 平滑无角 + 高闭合度 = 圆
+        if corner_n == 2 and circ >= self.circ_circle_min:
+            return 'circle'                       # 粗栅格圆的退化凸包
+        if corner_n == 3:
+            return 'triangle'
+        if corner_n == 4:
+            return 'square' if fill >= self.fill_square_min else 'quad'
+        return 'square' if fill >= self.fill_square_min else \
+            ('circle' if fill <= self.fill_circle_max else 'blob')
+
+    # ------------------------------------------------------------------ #
+    def process(self, t, frame):
+        """单帧 → 区域事件列表（时间戳 / 强度 / 身份候选 / 特征标签）。"""
+        events = []
+        if frame is None:
+            self.prev_frame = None
+            return events
+        frame = np.asarray(frame, dtype=np.int32)
+        motion = np.zeros_like(frame)
+        if self.prev_frame is not None:
+            motion = (frame != self.prev_frame).astype(np.int32)
+        for cells in self._regions(frame):
+            self.region_counter += 1
+            feats = self._region_features(cells)
+            # 空间位置到通道：质心 x 量化到视觉通道
+            chan = int(round(feats['cx'] / max(1, self.W - 1) * (VIS_N - 1)))
+            chan = max(0, min(VIS_N - 1, chan))
+            intensity = min(1.0, feats['area'] / 80.0)          # 面积强度归一
+            tags = [feats['shape'], 'color_%d' % int(frame[cells[0][0], cells[0][1]])]
+            has_motion = bool(motion[cells[0][0], cells[0][1]] > self.motion_thresh)
+            if has_motion:
+                tags.append('moving')
+            events.append({'t': int(t), 'modality': 'vision', 'channel': chan,
+                           'intensity': intensity,
+                           'source_id': 'region_%d' % self.region_counter,
+                           'tags': tags, 'feats': feats})
+        self.prev_frame = frame
+        return events
+
+
+class AudioEncoder:
+    """波形 → 包络 / 起始点 / 节律 / 音高 → 声源事件。"""
+
+    def __init__(self, params=None):
+        p = {} if params is None else params
+        self.sr = int(p.get('audio_sr', 8000))       # 采样率 | Hz | 8000
+        self.frame_len = int(p.get('audio_frame', 200))  # 每步波形帧长 | 采样 | 200
+        self.env_tau = float(p.get('env_tau', 50.0))     # 包络积分常数 | 采样 | 50
+        self.onset_thresh = float(p.get('onset_thresh', 0.08))  # 起始点阈值 | 幅值 | 0.08
+        self.silence_thresh = float(p.get('silence_thresh', 0.02))  # 静默阈值 | 0.02
+        self.pitch_mid_hz = float(p.get('pitch_mid_hz', 450.0))    # 低/中分界 | Hz | 450
+        self.pitch_high_hz = float(p.get('pitch_high_hz', 700.0))  # 中/高分界 | Hz | 700
+        self.env = 0.0
+        self.was_silent = True
+        self.last_onset = None
+        self.tone_counter = 0
+        self.current_pitch = 'low'
+        self.carry = np.zeros(0)
+
+    # ------------------------------------------------------------------ #
+    def process(self, t, samples):
+        """一帧波形 → 包络/起始点/音高事件（流式，跨帧续传）。"""
+        events = []
+        if samples is None or len(samples) == 0:
+            self.env = max(0.0, self.env - 0.01)
+            self.was_silent = True
+            return events
+        x = np.concatenate([self.carry, np.asarray(samples, dtype=np.float64)])
+        self.carry = np.zeros(0)
+        k_env = 1.0 - math.exp(-1.0 / max(self.env_tau, 1e-6))
+        seg_env = []
+        for v in x:
+            self.env = self.env * (1.0 - k_env) + abs(v) * k_env
+            seg_env.append(self.env)
+        env_arr = np.asarray(seg_env)
+        peak = float(np.max(env_arr)) if len(env_arr) else 0.0
+        # 起始点检测：静默→超阈，或发声中音高跳变（无需静默间隔）。
+        # 人耳可识别连续音高变化（300Hz→800Hz），不应要求先静默才重估 onset；
+        # 否则连续教学/连续音高下，后一个音高既不触发 onset、rhythm 又超 12 拍窗口，
+        # 导致其无音频事件、共现证据累积不到、queried_audio_tags 残留旧档位，
+        # 判别被旧档位主导（共享形状的对象按当前音高+颜色区分时就会误判）。
+        if peak >= self.onset_thresh:
+            freq, pitch = self._estimate_pitch(x)
+            if self.was_silent or pitch != self.current_pitch:
+                self.tone_counter += 1
+                self.current_pitch = pitch
+                chan = 0 if pitch == 'low' else (AUD_N // 2 if pitch == 'mid' else AUD_N - 1)
+                events.append({'t': int(t), 'modality': 'audio', 'channel': chan,
+                               'intensity': min(1.0, peak * 8.0),
+                               'source_id': 'tone_%d_%s' % (self.tone_counter, pitch),
+                               'tags': [pitch, 'onset'], 'freq': freq})
+                self.last_onset = int(t)
+                self.was_silent = False
+        elif peak < self.silence_thresh:
+            self.was_silent = True
+        # 持续发声步：音高随当前波形逐拍刷新。修复早期口径——音高只在 onset
+        # 跳变拍重估，连续发声段内切频会让 current_pitch 残留上一段档位，
+        # rhythm 事件全程带残留 pitch，导致中/后段频率被误标、对应共现证据落不到
+        # 正确档位。此处仅做前端波形→标签编码，不改 LIF/可塑性/信用/权重规则。
+        if self.last_onset is not None and 1 <= int(t) - self.last_onset <= 12 \
+                and peak >= self.onset_thresh * 0.6:
+            freq, pitch = self._estimate_pitch(x)
+            self.current_pitch = pitch
+            events.append({'t': int(t), 'modality': 'audio', 'channel': AUD_N // 2,
+                           'intensity': min(1.0, peak * 6.0),
+                           'source_id': 'rhythm_%d' % self.tone_counter,
+                           'tags': ['rhythm', self.current_pitch]})
+        return events
+
+    # ------------------------------------------------------------------ #
+    def _estimate_pitch(self, x):
+        """过零率 → 频率估计（显式计数），返回 (freq, pitch 档位)。"""
+        zc = 0
+        for i in range(1, len(x)):
+            if (x[i - 1] < 0 <= x[i]) or (x[i - 1] >= 0 > x[i]):
+                zc += 1
+        freq = zc * self.sr / (2.0 * max(1, len(x)))
+        if freq < self.pitch_mid_hz:
+            pitch = 'low'
+        elif freq < self.pitch_high_hz:
+            pitch = 'mid'
+        else:
+            pitch = 'high'
+        return freq, pitch
+
+
+class TextEncoder:
+    """文本语义单元 → 共现锚点通道 → 文本事件（前端共现统计，非标注）。"""
+
+    def __init__(self, params=None):
+        p = {} if params is None else params
+        self.anchor_dim = int(p.get('txt_anchor_dim', TXT_N))   # 锚点通道数 | 20
+        self.anchor_inc = float(p.get('anchor_inc', 0.1))       # 共现累积步长 | 0.1
+        self.token_vecs = {}        # token → 锚点向量（前端账本）
+        self.context = deque(maxlen=8)
+
+    # ------------------------------------------------------------------ #
+    def _anchor_of(self, token):
+        """token 的锚点通道：共现向量 argmax（无向量则先占新锚点）。"""
+        if token not in self.token_vecs:
+            vec = np.zeros(self.anchor_dim)
+            used = set()
+            for v in self.token_vecs.values():
+                used.add(int(np.argmax(v)))
+            free = [i for i in range(self.anchor_dim) if i not in used]
+            if free:
+                vec[free[0]] = 1.0
+            else:
+                vec[len(self.token_vecs) % self.anchor_dim] = 1.0
+            self.token_vecs[token] = vec
+        return int(np.argmax(self.token_vecs[token]))
+
+    # ------------------------------------------------------------------ #
+    def process(self, t, text):
+        """一句文本 → 语义单元事件（共现向量实时更新，显式循环）。"""
+        events = []
+        if not text:
+            return events
+        tokens = [tok.lower() for tok in str(text).replace('?', ' ').split()]
+        for i, tok in enumerate(tokens):
+            if not tok:
+                continue
+            anchor = self._anchor_of(tok)
+            events.append({'t': int(t), 'modality': 'text', 'channel': anchor,
+                           'intensity': 1.0, 'source_id': tok, 'tags': [tok]})
+            # 共现累积：与近窗内其他 token 的锚点互增（前端统计账本）
+            for ctx in list(self.context)[-6:]:
+                self.token_vecs[tok][self._anchor_of(ctx)] += self.anchor_inc
+            self.context.append(tok)
+        return events
+
+
+class PerceptionLayer:
+    """三模态感知事件层：统一事件记录 + L0 脉冲注入映射。"""
+
+    def __init__(self, params=None):
+        p = {} if params is None else params
+        self.vision = VisionEncoder(p)
+        self.audio = AudioEncoder(p)
+        self.text = TextEncoder(p)
+        self.intensity_half = float(p.get('intensity_half', 0.5))  # 脉冲数映射半值 | 0.5
+        self.window = deque(maxlen=240)      # 近窗事件记录（概念绑定证据源）
+        self.step_events = []
+
+    # ------------------------------------------------------------------ #
+    def process(self, t, inputs):
+        """一拍感知：inputs = {'vision': 帧|None, 'audio': 采样|None, 'text': 文本|None}。"""
+        events = []
+        events += self.vision.process(t, inputs.get('vision'))
+        events += self.audio.process(t, inputs.get('audio'))
+        events += self.text.process(t, inputs.get('text'))
+        self.step_events = events
+        for e in events:
+            self.window.append(e)
+        return events
+
+    # ------------------------------------------------------------------ #
+    def events_to_l0(self, events):
+        """事件 → 基座 L0 通道脉冲映射（强度 → 脉冲数，前端显式映射）。"""
+        l0_map = {}
+        for e in events:
+            if e['modality'] == 'vision':
+                cid = VIS_BASE + int(e['channel'])
+            elif e['modality'] == 'audio':
+                cid = AUD_BASE + int(e['channel'])
+            else:
+                cid = TXT_BASE + int(e['channel'])
+            count = 1 + (1 if e['intensity'] >= self.intensity_half else 0)
+            l0_map[cid] = l0_map.get(cid, 0) + count
+        return l0_map
+
+    def recent_events(self, k=40):
+        """近窗事件（概念绑定证据）。"""
+        return list(self.window)[-k:]
+
+    def total_intensity(self, events):
+        return float(sum(e['intensity'] for e in events))

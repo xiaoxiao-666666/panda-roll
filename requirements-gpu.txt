@@ -1,0 +1,5 @@
+-r requirements.txt
+
+# Install the CUDA build matching your driver, for example:
+# pip install torch --index-url https://download.pytorch.org/whl/cu124
+torch>=2.1
