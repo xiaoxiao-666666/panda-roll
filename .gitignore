@@ -24,6 +24,10 @@ Thumbs.db
 *.key
 *.pem
 
+# Local owner identity / private deployment profile
+/config/owner.local.*
+*.local.env
+
 # Generated outputs, logs and databases
 /panda_roll/outputs/*
 !/panda_roll/outputs/.gitkeep
